@@ -29,7 +29,7 @@
 //  * ONE round trip per coin. Re-entering a coin we just sold is churn
 //    that pays the tx fee twice for the same idea; the replay has far more
 //    than 20 fresh coins, so breadth is free.
-  * Determinism: every decision comes from the harness state only. No
+//  * Determinism: every decision comes from the harness state only. No
 //    clock, no environment, no Math.random — the two grading runs must
 //    produce byte-identical action logs.
 //
@@ -94,6 +94,25 @@ function changeBps(a: Price, b: Price): bigint {
 
 function priceOf(c: Curve): Price {
   return { num: c.virtual_quote_reserves, den: c.virtual_token_reserves };
+}
+
+/** Coerce a wire value to a non-negative bigint; malformed input becomes 0n. */
+function u64(v: unknown): bigint {
+  if (typeof v === 'bigint') return v < 0n ? 0n : v;
+  if (typeof v === 'number') {
+    if (!Number.isFinite(v) || v < 0) return 0n;
+    return BigInt(Math.trunc(v));
+  }
+  if (typeof v === 'string') {
+    const s = v.trim();
+    if (!/^\d+$/.test(s)) return 0n;
+    try {
+      return BigInt(s);
+    } catch {
+      return 0n;
+    }
+  }
+  return 0n;
 }
 
 // ------------------------------------------------------------------ per-coin bookkeeping
@@ -179,8 +198,8 @@ function noteFills(fills: readonly Fill[]): void {
     const b = books.get(f.mint);
     if (b === undefined) continue;
     if (f.side === 'buy') {
-      const tokens = BigInt(f.token_amount);
-      const quote = BigInt(f.quote_lamports);
+      const tokens = u64(f.token_amount);
+      const quote = u64(f.quote_lamports);
       if (tokens > 0n && quote > 0n) {
         b.entry = { num: quote, den: tokens };
         b.entrySlot = f.slot;
@@ -279,50 +298,61 @@ function entryOrders(state: BotState, batch: Batch, orders: (BuyInput | SellInpu
 
 await runBot({
   onBatch(state, batch) {
-    noteFills(batch.fills);
+    try {
+      noteFills(batch.fills);
 
-    // Observe: record this batch's prices and trades for every tracked coin.
-    // NOTE: batch.marks only covers mints we hold or have orders pending in,
-    // so candidate prices must come from the events themselves — a
-    // TradeEvent carries the curve's post-trade virtual reserves, and a
-    // CreateEvent its initial reserves. Sampling only from marks left every
-    // candidate without a price history and the bot never bought anything.
-    const samplePrice = (b: CoinBook, num: bigint, den: bigint): void => {
-      if (den === 0n || num === 0n) return;
-      const last = b.samples[b.samples.length - 1];
-      if (last !== undefined && last.slot === state.slot) last.price = { num, den };
-      else b.samples.push({ slot: state.slot, price: { num, den } });
-    };
-    for (const e of batch.events) {
-      if (e.event === 'CreateEvent') {
-        const b = bookFor(e.mint, state.slot);
-        samplePrice(b, BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves));
-      }
-      const b = books.get(e.mint);
-      if (b === undefined) continue;
-      if (e.event === 'TradeEvent') {
-        b.trades += 1;
-        b.ticks.push({ slot: state.slot, sol: BigInt(e.sol_amount), isBuy: e.is_buy });
-        samplePrice(b, BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves));
-      }
-    }
-    for (const m of batch.marks) {
-      const b = books.get(m.mint);
-      if (b === undefined) continue;
-      const p: Price = {
-        num: BigInt(m.virtual_quote_reserves),
-        den: BigInt(m.virtual_token_reserves),
+      // Observe: record this batch's prices and trades for every tracked coin.
+      // NOTE: batch.marks only covers mints we hold or have orders pending in,
+      // so candidate prices must come from the events themselves — a
+      // TradeEvent carries the curve's post-trade virtual reserves, and a
+      // CreateEvent its initial reserves. Sampling only from marks left every
+      // candidate without a price history and the bot never bought anything.
+      // Books for decided coins are frozen (no more samples/ticks recorded
+      // for them), and every book touched this batch is pruned, so per-batch
+      // work stays bounded instead of growing with history.
+      const touched = new Set<CoinBook>();
+      const samplePrice = (b: CoinBook, num: bigint, den: bigint): void => {
+        if (den === 0n || num === 0n) return;
+        const last = b.samples[b.samples.length - 1];
+        if (last !== undefined && last.slot === state.slot) last.price = { num, den };
+        else b.samples.push({ slot: state.slot, price: { num, den } });
       };
-      if (p.den === 0n || p.num === 0n) continue;
-      const last = b.samples[b.samples.length - 1];
-      if (last === undefined || last.slot !== state.slot) b.samples.push({ slot: state.slot, price: p });
-      else last.price = p;
-      prune(b, state.slot);
-    }
+      for (const e of batch.events) {
+        if (e.event === 'CreateEvent') {
+          const b = bookFor(e.mint, state.slot);
+          samplePrice(b, u64(e.virtual_quote_reserves), u64(e.virtual_token_reserves));
+          touched.add(b);
+        }
+        const b = books.get(e.mint);
+        if (b === undefined || b.decided) continue;
+        if (e.event === 'TradeEvent') {
+          b.trades += 1;
+          b.ticks.push({ slot: state.slot, sol: u64(e.sol_amount), isBuy: e.is_buy });
+          samplePrice(b, u64(e.virtual_quote_reserves), u64(e.virtual_token_reserves));
+          touched.add(b);
+        }
+      }
+      for (const m of batch.marks) {
+        const b = books.get(m.mint);
+        if (b === undefined) continue;
+        const p: Price = {
+          num: u64(m.virtual_quote_reserves),
+          den: u64(m.virtual_token_reserves),
+        };
+        if (p.den === 0n || p.num === 0n) continue;
+        const last = b.samples[b.samples.length - 1];
+        if (last === undefined || last.slot !== state.slot) b.samples.push({ slot: state.slot, price: p });
+        else last.price = p;
+        prune(b, state.slot);
+      }
+      for (const b of touched) prune(b, state.slot);
 
-    const orders: (BuyInput | SellInput)[] = [];
-    orders.push(...exitOrders(state));
-    entryOrders(state, batch, orders);
-    return orders;
+      const orders: (BuyInput | SellInput)[] = [];
+      orders.push(...exitOrders(state));
+      entryOrders(state, batch, orders);
+      return orders;
+    } catch {
+      return [];
+    }
   },
 });
